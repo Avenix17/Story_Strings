@@ -218,3 +218,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# StoryStrings: local app data (may contain real user stories)
+*.db
+*.sqlite3
+backups/
+exports/
+
+# Keys and certificates
+*.key
+*.pem
+
+# OS files
+.DS_Store
+Thumbs.db
