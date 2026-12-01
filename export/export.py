@@ -1,7 +1,7 @@
 """ExportService: full JSON backups, restore, and readable exports (FR-4, US-2).
 
 Backups contain every storyboard the logged-in user owns, so they can be
-restored after data loss. Readable exports (Markdown now, PDF later) are for
+restored after data loss. Readable exports (Markdown and PDF) are for
 sharing or printing one storyboard and cannot be restored.
 """
 import json
@@ -9,11 +9,14 @@ import os
 import sqlite3
 import tempfile
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from pathlib import Path
+from typing import Callable, Optional, Union
+
+from fpdf import FPDF
 
 from auth.auth import AuthService
 from data.storyboard_store import StoryboardOwnerMismatchError, StoryboardStore
-from models import ElementType, Storyboard
+from models import ElementType, StoryElement, Storyboard
 from models.utils import now
 
 BACKUP_FORMAT = "storystrings-backup"
@@ -26,6 +29,31 @@ _SECTION_TITLES = {
     ElementType.PLOT: "Plot",
     ElementType.MYTHOLOGY: "Mythology",
 }
+
+FontPair = tuple[str, str]  # (regular .ttf, bold .ttf)
+AUTO = "auto"
+
+
+def _font_candidates() -> list[FontPair]:
+    windows = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    linux = Path("/usr/share/fonts/truetype/dejavu")
+    mac = Path("/System/Library/Fonts/Supplemental")
+    return [
+        (str(windows / "DejaVuSans.ttf"), str(windows / "DejaVuSans-Bold.ttf")),
+        (str(windows / "segoeui.ttf"), str(windows / "segoeuib.ttf")),
+        (str(windows / "arial.ttf"), str(windows / "arialbd.ttf")),
+        (str(linux / "DejaVuSans.ttf"), str(linux / "DejaVuSans-Bold.ttf")),
+        (str(mac / "Arial.ttf"), str(mac / "Arial Bold.ttf")),
+    ]
+
+
+def find_unicode_font() -> Optional[FontPair]:
+    """A regular+bold TrueType font on this computer that covers more than
+    Western European text, or None if none of the usual ones is installed."""
+    for regular, bold in _font_candidates():
+        if os.path.isfile(regular) and os.path.isfile(bold):
+            return regular, bold
+    return None
 
 
 class ExportError(Exception):
@@ -48,12 +76,19 @@ class RestoreResult:
 
 class ExportService:
     def __init__(self, auth: AuthService, store: StoryboardStore,
-                 on_change: Optional[Callable[[Storyboard], None]] = None):
+                 on_change: Optional[Callable[[Storyboard], None]] = None,
+                 pdf_fonts: Union[FontPair, None, str] = AUTO):
         """`on_change` is called with each storyboard a restore saves
-        (pass SyncManager.queue_change, as with StoryboardEditor)."""
+        (pass SyncManager.queue_change, as with StoryboardEditor).
+
+        `pdf_fonts` is a (regular, bold) pair of .ttf paths for PDF export.
+        "auto" looks for a common system font; None uses the PDF built-in
+        font, which only covers Western European characters.
+        """
         self._auth = auth
         self._store = store
         self._on_change = on_change
+        self._pdf_fonts = find_unicode_font() if pdf_fonts == AUTO else pdf_fonts
 
     # Backups
     def create_backup(self) -> dict:
@@ -71,7 +106,8 @@ class ExportService:
 
     def write_backup(self, path: str) -> str:
         """Write a full backup to `path` as JSON and return the path."""
-        _write_text(path, json.dumps(self.create_backup(), indent=2, ensure_ascii=False))
+        text = json.dumps(self.create_backup(), indent=2, ensure_ascii=False)
+        _write_bytes(path, text.encode("utf-8"))
         return path
 
     def read_backup(self, path: str) -> dict:
@@ -110,34 +146,58 @@ class ExportService:
     # Readable exports
     def export_markdown(self, storyboard_id: str) -> str:
         board = self._load(storyboard_id)
-        lines = [f"# {board.title}", "",
-                 f"_Last modified {board.last_modified:%Y-%m-%d %H:%M} UTC_", ""]
-
-        for type_, heading in _SECTION_TITLES.items():
-            elements = [e for e in board.elements.values() if e.type is type_]
-            if not elements:
-                continue
+        lines = [f"# {board.title}", "", f"_{_modified_line(board)}_", ""]
+        for heading, elements in _sections(board):
             lines += [f"## {heading}", ""]
             for e in elements:
                 lines += [f"### {e.title}", ""]
                 if e.description:
                     lines += [e.description, ""]
 
-        if board.links:
+        connections = _connections(board)
+        if connections:
             lines += ["## Connections", ""]
-            for link in board.links:
-                source = board.elements[link.source_element_id].title
-                target = board.elements[link.target_element_id].title
-                relation = f" *{link.relationship}* " if link.relationship else " "
+            for source, relationship, target in connections:
+                relation = f" *{relationship}* " if relationship else " "
                 lines.append(f"- **{source}**{relation}→ **{target}**")
             lines.append("")
 
         if not board.elements:
-            lines += ["_This storyboard is empty._", ""]
+            lines += [f"_{_EMPTY}_", ""]
         return "\n".join(lines)
 
     def write_markdown(self, storyboard_id: str, path: str) -> str:
-        _write_text(path, self.export_markdown(storyboard_id))
+        _write_bytes(path, self.export_markdown(storyboard_id).encode("utf-8"))
+        return path
+
+    def export_pdf(self, storyboard_id: str) -> bytes:
+        board = self._load(storyboard_id)
+        pdf = _StoryPDF(self._pdf_fonts)
+        pdf.set_title(board.title)
+        pdf.add_page()
+        pdf.heading(board.title, 22)
+        pdf.note(_modified_line(board))
+
+        for heading, elements in _sections(board):
+            pdf.heading(heading, 16, space_before=6)
+            for e in elements:
+                pdf.heading(e.title, 12, space_before=2)
+                if e.description:
+                    pdf.paragraph(e.description)
+
+        connections = _connections(board)
+        if connections:
+            pdf.heading("Connections", 16, space_before=6)
+            for source, relationship, target in connections:
+                middle = f" \u2014 {relationship} " if relationship else " "
+                pdf.paragraph(f"\u2022 {source}{middle}\u2192 {target}")
+
+        if not board.elements:
+            pdf.note(_EMPTY)
+        return bytes(pdf.output())
+
+    def write_pdf(self, storyboard_id: str, path: str) -> str:
+        _write_bytes(path, self.export_pdf(storyboard_id))
         return path
 
     def _load(self, storyboard_id: str) -> Storyboard:
@@ -146,6 +206,81 @@ class ExportService:
         if board is None or board.owner_id != user.user_id:
             raise StoryboardNotFoundError("Storyboard not found.")
         return board
+
+
+_EMPTY = "This storyboard is empty."
+
+
+def _modified_line(board: Storyboard) -> str:
+    return f"Last modified {board.last_modified:%Y-%m-%d %H:%M} UTC"
+
+
+def _sections(board: Storyboard) -> list[tuple[str, list[StoryElement]]]:
+    """(heading, elements) for each element type that has any, in display order."""
+    sections = []
+    for type_, heading in _SECTION_TITLES.items():
+        elements = [e for e in board.elements.values() if e.type is type_]
+        if elements:
+            sections.append((heading, elements))
+    return sections
+
+
+def _connections(board: Storyboard) -> list[tuple[str, str, str]]:
+    """(source title, relationship, target title) for each link."""
+    return [(board.elements[l.source_element_id].title, l.relationship,
+             board.elements[l.target_element_id].title) for l in board.links]
+
+
+# Stand-ins for common characters the PDF built-in font cannot draw.
+_LATIN1_FALLBACKS = str.maketrans({
+    "\u2014": "-", "\u2013": "-", "\u2192": "->", "\u2022": "-",
+    "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2026": "...",
+})
+
+
+class _StoryPDF(FPDF):
+    def __init__(self, fonts: Optional[FontPair]):
+        super().__init__(format="letter")
+        self.set_margins(20, 20, 20)
+        self.set_auto_page_break(True, margin=20)
+        self._unicode = fonts is not None
+        if self._unicode:
+            self.add_font("Body", "", fonts[0])
+            self.add_font("Body", "B", fonts[1])
+            self._family = "Body"
+        else:
+            self._family = "Helvetica"
+
+    def footer(self):
+        self.set_y(-15)
+        self.set_font(self._family, "", 9)
+        self.set_text_color(120)
+        self.cell(0, 10, f"Page {self.page_no()}", align="C")
+
+    def _text(self, text: str) -> str:
+        if self._unicode:
+            return text
+        text = text.translate(_LATIN1_FALLBACKS)
+        return text.encode("latin-1", "replace").decode("latin-1")
+
+    def _write(self, text: str, size: float, style: str = "", gray: int = 0):
+        self.set_font(self._family, style, size)
+        self.set_text_color(gray)
+        self.multi_cell(0, size * 0.5, self._text(text), align="L",
+                        new_x="LMARGIN", new_y="NEXT")
+
+    def heading(self, text: str, size: float, space_before: float = 0):
+        self.ln(space_before)
+        self._write(text, size, "B")
+        self.ln(1.5)
+
+    def paragraph(self, text: str):
+        self._write(text, 11)
+        self.ln(2)
+
+    def note(self, text: str):
+        self._write(text, 10, gray=110)
+        self.ln(2)
 
 
 def _parse_backup(backup: dict) -> list[Storyboard]:
@@ -167,13 +302,18 @@ def _parse_backup(backup: dict) -> list[Storyboard]:
     return boards
 
 
-def _write_text(path: str, text: str) -> None:
+def _write_bytes(path: str, data: bytes) -> None:
     """Write via a temp file and rename, so a crash never leaves a half-written file."""
     directory = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    except FileNotFoundError:
+        raise ExportError("That folder does not exist.") from None
+    except PermissionError:
+        raise ExportError("StoryStrings is not allowed to save files in that folder.") from None
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
         os.replace(tmp, path)
     except BaseException:
         os.remove(tmp)

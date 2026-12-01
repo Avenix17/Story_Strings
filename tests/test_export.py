@@ -1,13 +1,15 @@
 import json
 import os
+import re
 import tempfile
 import unittest
+import zlib
 
 from auth.auth import AuthService, InvalidCredentialsError
 from data.storyboard_store import StoryboardStore
 from data.user_store import UserStore
-from export.export import (BACKUP_FORMAT, ExportService, InvalidBackupError,
-                           StoryboardNotFoundError)
+from export.export import (BACKUP_FORMAT, ExportError, ExportService,
+                           InvalidBackupError, StoryboardNotFoundError)
 from storyboard.storyboard import StoryboardEditor
 
 
@@ -153,6 +155,68 @@ class ExportServiceTests(unittest.TestCase):
         self._switch_to_bob()
         with self.assertRaises(StoryboardNotFoundError):
             self.export.export_markdown(self.board.storyboard_id)
+        with self.assertRaises(StoryboardNotFoundError):
+            self.export.export_pdf(self.board.storyboard_id)
+
+    # PDF
+    def _builtin_font_export(self):
+        return ExportService(self.auth, self.boards, pdf_fonts=None)
+
+    def test_pdf_with_builtin_font_contains_the_story(self):
+        self.editor.add_element(self.board.storyboard_id, "Zoë — “the café owner”", "plot")
+        pdf = self._builtin_font_export().export_pdf(self.board.storyboard_id)
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        text = _pdf_text(pdf)
+        for expected in ("The Long Road", "Characters", "Mara", "A reluctant guide.",
+                         "Settings", "Ashford", "Mythology", "Connections",
+                         "- Mara - grew up in -> Ashford",
+                         "- The Drowned King -> Ashford", "Page 1"):
+            self.assertIn(expected, text)
+        # Characters the built-in font lacks are swapped; accents are kept.
+        self.assertIn('Zoë - "the café owner"', text)
+
+    def test_pdf_with_unicode_font(self):
+        export = ExportService(self.auth, self.boards)  # auto-detect
+        if export._pdf_fonts is None:
+            self.skipTest("no Unicode system font installed")
+        self.editor.add_element(self.board.storyboard_id, "Ōkami — Λύκος", "mythology")
+        pdf = export.export_pdf(self.board.storyboard_id)
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        self.assertIn(b"/FontFile2", pdf)  # the TrueType font is embedded
+
+    def test_long_storyboard_spans_pages(self):
+        for i in range(40):
+            self.editor.add_element(self.board.storyboard_id, f"Scene {i}", "plot",
+                                    "Something happens here. " * 30)
+        pdf = self._builtin_font_export().export_pdf(self.board.storyboard_id)
+        self.assertGreater(pdf.count(b"/Type /Page\n"), 3)
+        self.assertIn("Scene 39", _pdf_text(pdf))
+
+    def test_write_pdf_and_empty_storyboard(self):
+        empty = self.editor.create_storyboard("Blank")
+        path = self._builtin_font_export().write_pdf(empty.storyboard_id, self._path("b.pdf"))
+        with open(path, "rb") as f:
+            data = f.read()
+        self.assertTrue(data.startswith(b"%PDF-"))
+        self.assertIn("This storyboard is empty.", _pdf_text(data))
+        self.assertEqual(os.listdir(self.tmp.name), ["b.pdf"])
+
+    def test_saving_to_missing_folder_is_a_friendly_error(self):
+        missing = os.path.join(self.tmp.name, "nope", "backup.json")
+        with self.assertRaises(ExportError) as ctx:
+            self.export.write_backup(missing)
+        self.assertEqual(str(ctx.exception), "That folder does not exist.")
+
+
+def _pdf_text(pdf: bytes) -> str:
+    """The raw text-drawing operators from every page (built-in fonts only)."""
+    chunks = []
+    for stream in re.findall(rb"stream\r?\n(.*?)\r?\nendstream", pdf, re.S):
+        try:
+            chunks.append(zlib.decompress(stream).decode("latin-1"))
+        except zlib.error:
+            pass
+    return "".join(chunks)
 
 
 if __name__ == "__main__":

@@ -1,2 +1,3 @@
-# Auth, storage, and the test suite currently use only the standard library.
+# Auth, storage, and sync use only the standard library.
 # UI / server dependencies get added here once the stack is chosen.
+fpdf2==2.9.0  # PDF export (FR-4)
