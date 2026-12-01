@@ -18,6 +18,16 @@ python main.py
 
 Accounts and storyboards are stored in `~/.storystrings/storystrings.db` (set `STORYSTRINGS_HOME` to change the folder).
 
+## Server
+Install the dependencies, then start the API server (http://127.0.0.1:5000):
+
+```
+pip install -r requirements.txt
+python -m server.app
+```
+
+Server accounts and sessions are stored in `~/.storystrings/server.db` (set `STORYSTRINGS_SERVER_DB` to use another file). The endpoints are listed at the top of `server/app.py`.
+
 ## Tests
 
 ```
