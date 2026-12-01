@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StoryStrings</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>StoryStrings</h1>
+    <div id="userbar" hidden>
+      <span id="user-email"></span>
+      <button id="logout-btn" type="button">Log out</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Login / Register -->
+    <section id="auth-view" class="card">
+      <h2 id="auth-title">Log in</h2>
+      <form id="auth-form">
+        <label>Email <input id="email" type="email" required autocomplete="email"></label>
+        <label>Password <input id="password" type="password" required minlength="8" autocomplete="current-password"></label>
+        <p id="auth-error" class="error" role="alert"></p>
+        <button type="submit" id="auth-submit">Log in</button>
+      </form>
+      <p><a href="#" id="auth-toggle">Need an account? Register</a></p>
+    </section>
+
+    <!-- Storyboard -->
+    <section id="board-view" hidden>
+      <form id="element-form" class="card">
+        <h2>Add an element</h2>
+        <label>Type
+          <select id="el-type">
+            <option value="character">Character</option>
+            <option value="setting">Setting</option>
+            <option value="plot">Plot</option>
+            <option value="mythology">Mythology</option>
+          </select>
+        </label>
+        <label>Title <input id="el-title" required></label>
+        <label>Description <textarea id="el-desc" rows="3"></textarea></label>
+        <button type="submit">Add</button>
+      </form>
+
+      <div id="columns"></div>
+      <p id="save-status" aria-live="polite"></p>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
