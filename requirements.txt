@@ -1,0 +1,2 @@
+# Auth, storage, and the test suite currently use only the standard library.
+# UI / server dependencies get added here once the stack is chosen.
