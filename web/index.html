@@ -8,16 +8,16 @@
 </head>
 <body>
   <header>
-    <h1>StoryStrings</h1>
+    <h1><a href="#" id="home-link">StoryStrings</a></h1>
     <div id="userbar" hidden>
       <span id="user-email"></span>
-      <button id="logout-btn" type="button">Log out</button>
+      <button id="logout-btn" type="button" class="secondary">Log out</button>
     </div>
   </header>
 
   <main>
     <!-- Login / Register -->
-    <section id="auth-view" class="card">
+    <section id="auth-view" class="card narrow">
       <h2 id="auth-title">Log in</h2>
       <form id="auth-form">
         <label>Email <input id="email" type="email" required autocomplete="email"></label>
@@ -28,25 +28,54 @@
       <p><a href="#" id="auth-toggle">Need an account? Register</a></p>
     </section>
 
-    <!-- Storyboard -->
-    <section id="board-view" hidden>
+    <!-- Storyboard list -->
+    <section id="list-view" hidden>
+      <form id="board-form" class="card inline-form">
+        <label>New storyboard <input id="board-title" required placeholder="e.g. My Novel"></label>
+        <button type="submit">Create</button>
+      </form>
+      <p id="list-empty" class="muted" hidden>No storyboards yet. Create your first one above.</p>
+      <ul id="board-list" class="board-list"></ul>
+    </section>
+
+    <!-- Storyboard editor -->
+    <section id="editor-view" hidden>
+      <div class="editor-top">
+        <button id="back-btn" type="button" class="secondary">&larr; All storyboards</button>
+        <input id="board-name" aria-label="Storyboard title">
+        <span id="save-status" class="muted" aria-live="polite"></span>
+      </div>
+      <p id="editor-error" class="error" role="alert"></p>
+
       <form id="element-form" class="card">
         <h2>Add an element</h2>
-        <label>Type
-          <select id="el-type">
-            <option value="character">Character</option>
-            <option value="setting">Setting</option>
-            <option value="plot">Plot</option>
-            <option value="mythology">Mythology</option>
-          </select>
-        </label>
-        <label>Title <input id="el-title" required></label>
-        <label>Description <textarea id="el-desc" rows="3"></textarea></label>
-        <button type="submit">Add</button>
+        <div class="row">
+          <label>Type
+            <select id="el-type">
+              <option value="character">Character</option>
+              <option value="setting">Setting</option>
+              <option value="plot">Plot</option>
+              <option value="mythology">Mythology</option>
+            </select>
+          </label>
+          <label class="grow">Title <input id="el-title" required></label>
+        </div>
+        <label>Description <textarea id="el-desc" rows="2"></textarea></label>
+        <button type="submit">Add element</button>
       </form>
 
       <div id="columns"></div>
-      <p id="save-status" aria-live="polite"></p>
+
+      <form id="link-form" class="card">
+        <h2>Connect two elements</h2>
+        <div class="row">
+          <label class="grow">From <select id="link-source"></select></label>
+          <label class="grow">To <select id="link-target"></select></label>
+          <label class="grow">Relationship <input id="link-rel" placeholder="e.g. lives in"></label>
+        </div>
+        <button type="submit">Connect</button>
+        <ul id="link-list" class="link-list"></ul>
+      </form>
     </section>
   </main>
 
