@@ -5,12 +5,15 @@ import hmac
 import os
 import re
 import secrets
+from functools import cache
 from typing import Optional
 
 from data.user_store import DuplicateEmailError, UserStore
 from models import User
 
 MIN_PASSWORD_LENGTH = 8
+# scrypt is slow on purpose; a cap stops huge "passwords" from tying up the server.
+MAX_PASSWORD_LENGTH = 1024
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # scrypt parameters (stdlib, no extra dependency). They are stored in the hash
@@ -59,6 +62,13 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
+@cache
+def _dummy_hash() -> str:
+    """A real hash to check against when the email is unknown, so a failed
+    login takes the same time whether or not the account exists."""
+    return hash_password(secrets.token_urlsafe(16))
+
+
 class AuthService:
     def __init__(self, store: UserStore):
         self._store = store
@@ -77,6 +87,10 @@ class AuthService:
             raise InvalidInputError(
                 f"Password must be at least {MIN_PASSWORD_LENGTH} characters."
             )
+        if len(password) > MAX_PASSWORD_LENGTH:
+            raise InvalidInputError(
+                f"Password must be at most {MAX_PASSWORD_LENGTH} characters."
+            )
         user = User(email=email, password_hash=hash_password(password))
         try:
             self._store.add(user)
@@ -84,11 +98,27 @@ class AuthService:
             raise EmailTakenError("An account with that email already exists.") from None
         return user
 
-    def login(self, email: str, password: str) -> User:
+    def verify_credentials(self, email: str, password: str) -> User:
+        """Check an email and password without starting a session.
+
+        The server uses this (it tracks sessions with SessionManager);
+        the desktop app uses login(), which also remembers the user.
+        """
+        # Same error, and roughly the same time, for an unknown email and a
+        # wrong password, so accounts cannot be probed.
+        failed = InvalidCredentialsError("Incorrect email or password.")
+        if len(password) > MAX_PASSWORD_LENGTH:
+            raise failed
         user = self._store.get_by_email(self._normalize_email(email))
-        # Same error for unknown email and wrong password, so accounts cannot be probed.
-        if user is None or not verify_password(password, user.password_hash):
-            raise InvalidCredentialsError("Incorrect email or password.")
+        if user is None:
+            verify_password(password, _dummy_hash())
+            raise failed
+        if not verify_password(password, user.password_hash):
+            raise failed
+        return user
+
+    def login(self, email: str, password: str) -> User:
+        user = self.verify_credentials(email, password)
         user.is_online = True
         self._current_user = user
         self.session_token = secrets.token_urlsafe(32)
