@@ -6,9 +6,11 @@ sharing or printing one storyboard and cannot be restored.
 """
 import json
 import os
+import re
 import sqlite3
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional, Union
 
@@ -69,9 +71,28 @@ class StoryboardNotFoundError(ExportError):
 
 
 @dataclass
+class RestorePreview:
+    """What restoring a backup would do, by storyboard title.
+
+    new:       not in the account now (never existed, or deleted); will be recreated
+    updated:   exists, and the backup copy is newer; will be replaced
+    unchanged: exists with the same content; nothing to do
+    conflicts: exists and was edited after the backup; kept unless overwrite_newer=True
+    blocked:   belongs to another account; never touched
+    """
+    new: list[str] = field(default_factory=list)
+    updated: list[str] = field(default_factory=list)
+    unchanged: list[str] = field(default_factory=list)
+    conflicts: list[str] = field(default_factory=list)
+    blocked: list[str] = field(default_factory=list)
+
+
+@dataclass
 class RestoreResult:
-    restored: list[str] = field(default_factory=list)  # storyboard titles
-    skipped: list[str] = field(default_factory=list)
+    restored: list[str] = field(default_factory=list)    # storyboard titles
+    unchanged: list[str] = field(default_factory=list)
+    kept_newer: list[str] = field(default_factory=list)  # conflicts left alone
+    skipped: list[str] = field(default_factory=list)     # blocked
 
 
 class ExportService:
@@ -119,19 +140,44 @@ class ExportService:
         except (json.JSONDecodeError, UnicodeDecodeError):
             raise InvalidBackupError("That file is not a StoryStrings backup.") from None
 
-    def restore_backup(self, backup: dict) -> RestoreResult:
+    def preview_restore(self, backup: dict) -> RestorePreview:
+        """Describe what restore_backup() would do, without changing anything.
+        Use it to show the user a confirmation before restoring."""
+        user = self._auth.require_user()
+        preview = RestorePreview()
+        for board in _parse_backup(backup):
+            getattr(preview, self._classify(board, user.user_id)).append(board.title)
+        return preview
+
+    def restore_backup(self, backup: dict, overwrite_newer: bool = False) -> RestoreResult:
         """Load storyboards from a backup into the current user's account.
 
-        A storyboard that still exists is replaced by the backup's version;
-        one that was deleted is recreated. Storyboards are always restored
-        as the current user's. The whole backup is checked before anything
-        is written, so a damaged file changes nothing.
+        Deleted storyboards are recreated and older ones are replaced.
+        A storyboard edited after the backup was made is kept as it is,
+        unless `overwrite_newer` is True. Another account's storyboards are
+        never touched. The whole backup is checked before anything is
+        written, so a damaged file changes nothing.
+
+        Restored storyboards are stamped with the current time, so sync
+        treats the restore as the latest edit instead of undoing it.
         """
         user = self._auth.require_user()
         boards = _parse_backup(backup)
         result = RestoreResult()
         for board in boards:
+            kind = self._classify(board, user.user_id)
+            if kind == "unchanged":
+                result.unchanged.append(board.title)
+                continue
+            if kind == "blocked":
+                result.skipped.append(board.title)
+                continue
+            if kind == "conflicts" and not overwrite_newer:
+                result.kept_newer.append(board.title)
+                continue
+
             board.owner_id = user.user_id
+            board.touch()
             try:
                 self._store.save(board)
             except (StoryboardOwnerMismatchError, sqlite3.IntegrityError):
@@ -143,23 +189,38 @@ class ExportService:
                 self._on_change(board)
         return result
 
+    def _classify(self, backup_board: Storyboard, user_id: str) -> str:
+        """Which RestorePreview list a storyboard from a backup belongs in."""
+        current = self._store.get(backup_board.storyboard_id)
+        if current is None:
+            return "new"
+        if current.owner_id != user_id:
+            return "blocked"
+        if _content(current) == _content(backup_board):
+            return "unchanged"
+        if backup_board.last_modified > current.last_modified:
+            return "updated"
+        # Edited since the backup, or a timestamp tie with different content:
+        # either way, overwriting could lose work.
+        return "conflicts"
+
     # Readable exports
     def export_markdown(self, storyboard_id: str) -> str:
         board = self._load(storyboard_id)
-        lines = [f"# {board.title}", "", f"_{_modified_line(board)}_", ""]
+        lines = [f"# {_md(board.title)}", "", f"_{_modified_line(board)}_", ""]
         for heading, elements in _sections(board):
             lines += [f"## {heading}", ""]
             for e in elements:
-                lines += [f"### {e.title}", ""]
+                lines += [f"### {_md(e.title)}", ""]
                 if e.description:
-                    lines += [e.description, ""]
+                    lines += [_md(e.description), ""]
 
         connections = _connections(board)
         if connections:
             lines += ["## Connections", ""]
             for source, relationship, target in connections:
-                relation = f" *{relationship}* " if relationship else " "
-                lines.append(f"- **{source}**{relation}→ **{target}**")
+                relation = f" *{_md(relationship)}* " if relationship else " "
+                lines.append(f"- **{_md(source)}**{relation}→ **{_md(target)}**")
             lines.append("")
 
         if not board.elements:
@@ -208,7 +269,55 @@ class ExportService:
         return board
 
 
+def _content(board: Storyboard) -> dict:
+    """A storyboard's data without its timestamp, for "is this the same?" checks."""
+    data = board.to_dict()
+    del data["last_modified"]
+    return data
+
+
+# File names
+
+# Characters Windows forbids in file names (and control characters).
+_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_WINDOWS_NAMES = {"CON", "PRN", "AUX", "NUL",
+                           *(f"COM{i}" for i in range(1, 10)),
+                           *(f"LPT{i}" for i in range(1, 10))}
+_MAX_NAME_LENGTH = 100
+
+
+def suggested_filename(title: str, extension: str) -> str:
+    """A safe default file name for exporting a storyboard,
+    e.g. "Act 1: The Fall" + "pdf" -> "Act 1 The Fall.pdf"."""
+    name = _UNSAFE_FILENAME_CHARS.sub("", title)
+    name = re.sub(r"\s+", " ", name).strip()
+    name = name[:_MAX_NAME_LENGTH].rstrip(". ")  # Windows drops trailing dots/spaces
+    if not name:
+        name = "storyboard"
+    elif name.split(".")[0].upper() in _RESERVED_WINDOWS_NAMES:
+        name = f"{name}_"
+    return f"{name}.{extension.lstrip('.')}"
+
+
+def backup_filename(when: Optional[datetime] = None) -> str:
+    """e.g. "storystrings-backup-2026-12-01.json"."""
+    return f"storystrings-backup-{(when or now()):%Y-%m-%d}.json"
+
+
+# Readable-export layout (shared by Markdown and PDF)
+
 _EMPTY = "This storyboard is empty."
+
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>#|])")
+_MD_LIST_MARKER = re.compile(r"^(\s*)([-+=])", re.M)     # "- item", "+ item", "==="
+_MD_NUMBERED = re.compile(r"^(\s*\d+)([.)])", re.M)      # "1. item", "2) item"
+
+
+def _md(text: str) -> str:
+    """Escape user text so Markdown shows it literally instead of formatting it."""
+    text = _MD_SPECIAL.sub(r"\\\1", text)
+    text = _MD_LIST_MARKER.sub(r"\1\\\2", text)
+    return _MD_NUMBERED.sub(r"\1\\\2", text)
 
 
 def _modified_line(board: Storyboard) -> str:
