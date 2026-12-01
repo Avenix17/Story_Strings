@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS elements (
     position      INTEGER NOT NULL,
     title         TEXT NOT NULL,
     description   TEXT NOT NULL,
-    type          TEXT NOT NULL
+    type          TEXT NOT NULL,
+    x             REAL,
+    y             REAL
 );
 CREATE INDEX IF NOT EXISTS idx_elements_board ON elements(storyboard_id);
 
@@ -53,7 +55,15 @@ class StoryboardStore:
         self._conn = sqlite3.connect(db_path)
         self._conn.execute("PRAGMA foreign_keys = ON")
         self._conn.executescript(_SCHEMA)
+        self._upgrade_schema()
         self._conn.commit()
+
+    def _upgrade_schema(self) -> None:
+        """Add the board-position columns to databases created before they existed."""
+        columns = {row[1] for row in self._conn.execute("PRAGMA table_info(elements)")}
+        for name in ("x", "y"):
+            if name not in columns:
+                self._conn.execute(f"ALTER TABLE elements ADD COLUMN {name} REAL")
 
     def save(self, board: Storyboard) -> None:
         """Insert or fully replace a storyboard, its elements, and its links.
@@ -79,9 +89,10 @@ class StoryboardStore:
             self._conn.execute("DELETE FROM elements WHERE storyboard_id = ?", (board.storyboard_id,))
             self._conn.executemany(
                 """INSERT INTO elements
-                       (element_id, storyboard_id, position, title, description, type)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                [(e.element_id, board.storyboard_id, i, e.title, e.description, e.type.value)
+                       (element_id, storyboard_id, position, title, description, type, x, y)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(e.element_id, board.storyboard_id, i, e.title, e.description,
+                  e.type.value, e.x, e.y)
                  for i, e in enumerate(board.elements.values())],
             )
             self._conn.executemany(
@@ -109,14 +120,14 @@ class StoryboardStore:
             created_date=datetime.fromisoformat(row[3]),
             last_modified=datetime.fromisoformat(row[4]),
         )
-        for element_id, title, description, type_ in self._conn.execute(
-            """SELECT element_id, title, description, type FROM elements
+        for element_id, title, description, type_, x, y in self._conn.execute(
+            """SELECT element_id, title, description, type, x, y FROM elements
                WHERE storyboard_id = ? ORDER BY position""",
             (storyboard_id,),
         ):
             board.elements[element_id] = StoryElement(
                 title=title, type=ElementType(type_),
-                description=description, element_id=element_id,
+                description=description, element_id=element_id, x=x, y=y,
             )
         board.links = [
             ElementLink(source_element_id=src, target_element_id=tgt,

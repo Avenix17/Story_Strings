@@ -76,6 +76,15 @@ class StoryboardEditor:
         self._save(board)
         return board.elements[element_id]
 
+    def move_element(self, storyboard_id: str, element_id: str,
+                     x: float, y: float) -> StoryElement:
+        """Save where an element sits on the bulletin board."""
+        board = self._load(storyboard_id)
+        with self._model_errors():
+            board.move_element(element_id, x, y)
+        self._save(board)
+        return board.elements[element_id]
+
     def remove_element(self, storyboard_id: str, element_id: str) -> None:
         """Delete an element and every link to or from it."""
         board = self._load(storyboard_id)
@@ -91,6 +100,12 @@ class StoryboardEditor:
             link = board.link_elements(source_id, target_id, relationship)
         self._save(board)
         return link
+
+    def update_link(self, storyboard_id: str, link_id: str, relationship: str) -> None:
+        board = self._load(storyboard_id)
+        with self._model_errors():
+            board.update_link(link_id, relationship.strip())
+        self._save(board)
 
     def remove_link(self, storyboard_id: str, link_id: str) -> None:
         board = self._load(storyboard_id)
