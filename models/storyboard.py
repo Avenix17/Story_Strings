@@ -39,6 +39,11 @@ class Storyboard:
         self._require(element_id).update_details(title, description)
         self.touch()
 
+    def move_element(self, element_id: str, x: float, y: float) -> None:
+        """Place an element on the bulletin board."""
+        self._require(element_id).move_to(x, y)
+        self.touch()
+
     def remove_element(self, element_id: str) -> None:
         """Delete an element and every link that points to or from it."""
         self._require(element_id)
@@ -55,6 +60,15 @@ class Storyboard:
         self.links.append(link)
         self.touch()
         return link
+
+    def update_link(self, link_id: str, relationship: str) -> None:
+        """Change the label on an existing link (for example "lives in")."""
+        for link in self.links:
+            if link.link_id == link_id:
+                link.relationship = relationship
+                self.touch()
+                return
+        raise KeyError(f"no link with id {link_id}")
 
     def remove_link(self, link_id: str) -> None:
         before = len(self.links)
