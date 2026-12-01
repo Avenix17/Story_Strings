@@ -19,6 +19,8 @@ let currentEmail = null;
 let boards = [];          // all of the user's storyboards
 let board = null;         // the storyboard open in the editor
 let editingId = null;     // element currently being edited
+let view = "board";       // "board" (bulletin board) or "list"
+const NOTE_W = 190;       // note width in px (keeps string endpoints simple)
 
 // ---------- storage ----------
 const load = (key, fallback) => JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
@@ -224,9 +226,210 @@ function removeLink(link) {
 const elementById = (id) => board.elements.find((e) => e.element_id === id);
 
 function renderEditor() {
+  renderBoard();
   renderColumns();
   renderLinkForm();
 }
+
+function setView(next) {
+  view = next;
+  $("board-wrap").hidden = view !== "board";
+  $("list-wrap").hidden = view !== "list";
+  $("view-board").setAttribute("aria-pressed", view === "board");
+  $("view-list").setAttribute("aria-pressed", view === "list");
+  hideStringMenu();
+}
+
+// ---------- bulletin board ----------
+const SVG_NS = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs = {}) => {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+  return node;
+};
+
+// Notes without a saved position get a spot on a loose grid.
+function ensurePositions() {
+  board.elements.forEach((e, i) => {
+    if (typeof e.x !== "number" || typeof e.y !== "number") {
+      e.x = 24 + (i % 4) * (NOTE_W + 32) + (Math.floor(i / 4) % 2) * 16;
+      e.y = 34 + Math.floor(i / 4) * 170;
+    }
+  });
+}
+
+function renderBoard() {
+  hideStringMenu();
+  ensurePositions();
+  const cork = $("corkboard");
+  cork.querySelectorAll(".note").forEach((n) => n.remove());
+  for (const el of board.elements) cork.append(noteCard(el));
+  drawStrings();
+}
+
+function noteCard(el) {
+  const pin = h("div", { class: "pin", title: "Drag from here onto another note to tie a string" });
+  pin.addEventListener("pointerdown", (e) => startString(e, el));
+
+  const note = h("div", { class: `note type-${el.type}` }, pin, h("span", { class: "tag" }, el.type));
+  note.dataset.id = el.element_id;
+  note.style.left = `${el.x}px`;
+  note.style.top = `${el.y}px`;
+
+  if (el.element_id === editingId) {
+    const title = h("input", { value: el.title, "aria-label": "Title" });
+    const desc = h("textarea", { rows: 3, value: el.description, "aria-label": "Description" });
+    note.append(title, desc, h("div", { class: "actions" },
+      h("button", { type: "button", class: "small", onclick: () => saveElement(el, title.value, desc.value) }, "Save"),
+      h("button", { type: "button", class: "small secondary",
+                    onclick: () => { editingId = null; editorError(""); renderEditor(); } }, "Cancel")));
+  } else {
+    note.append(
+      h("strong", {}, el.title),
+      el.description ? h("p", {}, el.description) : null,
+      h("div", { class: "actions" },
+        h("button", { type: "button", class: "small secondary",
+                      onclick: () => { editingId = el.element_id; renderEditor(); } }, "Edit"),
+        h("button", { type: "button", class: "small danger", onclick: () => removeElement(el) }, "Delete")));
+    note.addEventListener("pointerdown", (e) => startDrag(e, note, el));
+  }
+  return note;
+}
+
+// Dragging a note around the board.
+function startDrag(e, note, el) {
+  if (e.button !== 0 || e.target.closest("button, input, textarea, .pin")) return;
+  const cork = $("corkboard");
+  const startX = e.clientX, startY = e.clientY, origX = el.x, origY = el.y;
+  note.setPointerCapture(e.pointerId);
+  note.classList.add("dragging");
+
+  const move = (ev) => {
+    const maxX = cork.clientWidth - NOTE_W;
+    const maxY = cork.clientHeight - note.offsetHeight;
+    el.x = Math.round(Math.min(Math.max(0, origX + ev.clientX - startX), Math.max(0, maxX)));
+    el.y = Math.round(Math.min(Math.max(0, origY + ev.clientY - startY), Math.max(0, maxY)));
+    note.style.left = `${el.x}px`;
+    note.style.top = `${el.y}px`;
+    drawStrings();
+  };
+  const end = () => {
+    note.removeEventListener("pointermove", move);
+    note.removeEventListener("pointerup", end);
+    note.removeEventListener("pointercancel", end);
+    note.classList.remove("dragging");
+    persist();                       // auto-save the new position
+  };
+  note.addEventListener("pointermove", move);
+  note.addEventListener("pointerup", end);
+  note.addEventListener("pointercancel", end);
+}
+
+// Dragging from a pin to another note ties a new string.
+function startString(e, el) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const pin = e.currentTarget;
+  const cork = $("corkboard");
+  const svg = $("strings");
+  const origin = { x: el.x + NOTE_W / 2, y: el.y + 3 };
+  const temp = svgEl("line", { class: "temp", x1: origin.x, y1: origin.y, x2: origin.x, y2: origin.y });
+  svg.append(temp);
+  pin.setPointerCapture(e.pointerId);
+
+  const noteUnder = (ev) => {
+    const target = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".note");
+    return target && target.dataset.id !== el.element_id ? target : null;
+  };
+  let highlighted = null;
+  const move = (ev) => {
+    const rect = cork.getBoundingClientRect();
+    temp.setAttribute("x2", ev.clientX - rect.left - cork.clientLeft);
+    temp.setAttribute("y2", ev.clientY - rect.top - cork.clientTop);
+    const over = noteUnder(ev);
+    if (over !== highlighted) {
+      highlighted?.classList.remove("drop-target");
+      over?.classList.add("drop-target");
+      highlighted = over;
+    }
+  };
+  const end = (ev) => {
+    pin.removeEventListener("pointermove", move);
+    pin.removeEventListener("pointerup", end);
+    pin.removeEventListener("pointercancel", end);
+    temp.remove();
+    highlighted?.classList.remove("drop-target");
+    if (ev.type === "pointercancel") return;
+
+    const target = noteUnder(ev);
+    if (target) {
+      // Cancel on the prompt means "never mind", an empty answer means "no label".
+      const rel = prompt("How are these connected? (optional, e.g. \"lives in\")", "");
+      if (rel !== null) {
+        editorError("");
+        board.links.push({ link_id: uid(), source_element_id: el.element_id,
+                           target_element_id: target.dataset.id, relationship: rel.trim() });
+        persist();
+        renderEditor();
+      }
+    } else if (document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".note")) {
+      editorError("An element cannot be linked to itself.");
+    }
+  };
+  pin.addEventListener("pointermove", move);
+  pin.addEventListener("pointerup", end);
+  pin.addEventListener("pointercancel", end);
+}
+
+// Red strings: a drooping curve from pin to pin, with the relationship as a label.
+function drawStrings() {
+  const svg = $("strings");
+  svg.replaceChildren();
+  for (const link of board.links) {
+    const a = elementById(link.source_element_id);
+    const b = elementById(link.target_element_id);
+    if (!a || !b) continue;
+    const x1 = a.x + NOTE_W / 2, y1 = a.y + 3;
+    const x2 = b.x + NOTE_W / 2, y2 = b.y + 3;
+    const sag = 30 + Math.hypot(x2 - x1, y2 - y1) * 0.15;     // longer strings droop more
+    const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2 + sag;
+    const d = `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`;
+
+    const hit = svgEl("path", { class: "hit", d });
+    hit.addEventListener("click", (e) => showStringMenu(e, link));
+    svg.append(svgEl("path", { class: "string", d }), hit);
+
+    if (link.relationship) {
+      const label = svgEl("text", { class: "string-label",
+        x: (x1 + 2 * cx + x2) / 4, y: (y1 + 2 * cy + y2) / 4 + 4 });   // midpoint of the curve
+      label.textContent = link.relationship;
+      svg.append(label);
+    }
+  }
+}
+
+function showStringMenu(e, link) {
+  e.stopPropagation();
+  hideStringMenu();
+  const cork = $("corkboard");
+  const rect = cork.getBoundingClientRect();
+  const menu = h("div", { class: "string-menu", id: "string-menu" },
+    h("button", { type: "button", class: "small", onclick: () => {
+      hideStringMenu();
+      const rel = prompt("Relationship", link.relationship);
+      if (rel !== null) { link.relationship = rel.trim(); persist(); renderEditor(); }
+    } }, "Edit label"),
+    h("button", { type: "button", class: "small danger", onclick: () => {
+      hideStringMenu();
+      removeLink(link);
+    } }, "Remove string"));
+  menu.style.left = `${Math.min(e.clientX - rect.left, cork.clientWidth - 190)}px`;
+  menu.style.top = `${e.clientY - rect.top + 8}px`;
+  cork.append(menu);
+}
+
+function hideStringMenu() { $("string-menu")?.remove(); }
 
 function renderColumns() {
   const columns = $("columns");
@@ -255,7 +458,7 @@ function viewCard(el) {
     connected.length ? h("p", { class: "connections" }, connected.join("  ·  ")) : null,
     h("div", { class: "actions" },
       h("button", { type: "button", class: "small secondary",
-                    onclick: () => { editingId = el.element_id; renderColumns(); } }, "Edit"),
+                    onclick: () => { editingId = el.element_id; renderEditor(); } }, "Edit"),
       h("button", { type: "button", class: "small danger", onclick: () => removeElement(el) }, "Delete"),
     ),
   );
@@ -268,7 +471,7 @@ function editCard(el) {
     h("div", { class: "actions" },
       h("button", { type: "button", class: "small", onclick: () => saveElement(el, title.value, desc.value) }, "Save"),
       h("button", { type: "button", class: "small secondary",
-                    onclick: () => { editingId = null; editorError(""); renderColumns(); } }, "Cancel"),
+                    onclick: () => { editingId = null; editorError(""); renderEditor(); } }, "Cancel"),
     ),
   );
 }
@@ -310,6 +513,10 @@ $("back-btn").addEventListener("click", showList);
 $("board-name").addEventListener("change", renameBoard);
 $("element-form").addEventListener("submit", addElement);
 $("link-form").addEventListener("submit", addLink);
+$("view-board").addEventListener("click", () => setView("board"));
+$("view-list").addEventListener("click", () => setView("list"));
+document.addEventListener("click", hideStringMenu);
+setView("board");
 
 const existing = sessionStorage.getItem(SESSION_KEY);
 if (existing) startSession(existing); else show("auth-view");
