@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StoryStrings</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1><a href="#" id="home-link">StoryStrings</a></h1>
+    <div id="userbar" hidden>
+      <span id="user-email"></span>
+      <button id="logout-btn" type="button" class="secondary">Log out</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Login / Register -->
+    <section id="auth-view" class="card narrow">
+      <h2 id="auth-title">Log in</h2>
+      <form id="auth-form">
+        <label>Email <input id="email" type="email" required autocomplete="email"></label>
+        <label>Password <input id="password" type="password" required minlength="8" autocomplete="current-password"></label>
+        <p id="auth-error" class="error" role="alert"></p>
+        <button type="submit" id="auth-submit">Log in</button>
+      </form>
+      <p><a href="#" id="auth-toggle">Need an account? Register</a></p>
+    </section>
+
+    <!-- Storyboard list -->
+    <section id="list-view" hidden>
+      <form id="board-form" class="card inline-form">
+        <label>New storyboard <input id="board-title" required placeholder="e.g. My Novel"></label>
+        <button type="submit">Create</button>
+      </form>
+      <p id="list-empty" class="muted" hidden>No storyboards yet. Create your first one above.</p>
+      <ul id="board-list" class="board-list"></ul>
+    </section>
+
+    <!-- Storyboard editor -->
+    <section id="editor-view" hidden>
+      <div class="editor-top">
+        <button id="back-btn" type="button" class="secondary">&larr; All storyboards</button>
+        <input id="board-name" aria-label="Storyboard title">
+        <span id="save-status" class="muted" aria-live="polite"></span>
+      </div>
+      <p id="editor-error" class="error" role="alert"></p>
+
+      <form id="element-form" class="card">
+        <h2>Add an element</h2>
+        <div class="row">
+          <label>Type
+            <select id="el-type">
+              <option value="character">Character</option>
+              <option value="setting">Setting</option>
+              <option value="plot">Plot</option>
+              <option value="mythology">Mythology</option>
+            </select>
+          </label>
+          <label class="grow">Title <input id="el-title" required></label>
+        </div>
+        <label>Description <textarea id="el-desc" rows="2"></textarea></label>
+        <button type="submit">Add element</button>
+      </form>
+
+      <div class="view-toggle" role="group" aria-label="View">
+        <button type="button" id="view-board" class="secondary">Board</button>
+        <button type="button" id="view-list" class="secondary">List</button>
+      </div>
+
+      <!-- Bulletin board view -->
+      <div id="board-wrap">
+        <p class="muted">Drag notes around the board. Drag from a note's red pin onto another note to tie a string between them. Click a string to edit or remove it.</p>
+        <div id="corkboard">
+          <svg id="strings" xmlns="http://www.w3.org/2000/svg"></svg>
+        </div>
+      </div>
+
+      <!-- List view -->
+      <div id="list-wrap" hidden>
+        <div id="columns"></div>
+
+        <form id="link-form" class="card">
+          <h2>Connect two elements</h2>
+          <div class="row">
+            <label class="grow">From <select id="link-source"></select></label>
+            <label class="grow">To <select id="link-target"></select></label>
+            <label class="grow">Relationship <input id="link-rel" placeholder="e.g. lives in"></label>
+          </div>
+          <button type="submit">Connect</button>
+          <ul id="link-list" class="link-list"></ul>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
