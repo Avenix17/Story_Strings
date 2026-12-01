@@ -69,6 +69,8 @@ class StoryboardEditor:
                        title: Optional[str] = None,
                        description: Optional[str] = None) -> StoryElement:
         board = self._load(storyboard_id)
+        if title is not None:
+            title = self._clean_title(title)
         with self._model_errors():
             board.update_element(element_id, title, description)
         self._save(board)

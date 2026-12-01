@@ -81,6 +81,11 @@ class StoryboardEditorTests(unittest.TestCase):
         self.assertEqual(loaded.elements[hero.element_id].title, "Hero")
         self.assertEqual(loaded.elements[hero.element_id].description, "tall")
 
+        self.editor.update_element(board.storyboard_id, hero.element_id, title="  Heroine  ")
+        loaded = self.editor.open_storyboard(board.storyboard_id)
+        self.assertEqual(loaded.elements[hero.element_id].title, "Heroine")
+        self.assertEqual(loaded.elements[hero.element_id].description, "tall")
+
     def test_invalid_edits_are_rejected_and_not_saved(self):
         board = self.editor.create_storyboard("Novel")
         hero = self.editor.add_element(board.storyboard_id, "Hero", "character")
