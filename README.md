@@ -9,43 +9,62 @@ Preview
 Contributions
 # Installation
 
-## Before you start (one time)
+## One-time setup
 
-1. Install [Python 3.10 or newer](https://www.python.org/downloads/). On Windows, keep the default options when installing (this includes tkinter, which the desktop app needs).
-2. Download the project and open a terminal in its folder:
+1. Install [Python 3.10 or newer](https://www.python.org/downloads/) (keep the default options).
+2. Open PowerShell and run:
    ```
    git clone https://github.com/Avenix17/Story_Strings.git
    cd Story_Strings
-   ```
-3. Install the libraries the project uses:
-   ```
    pip install -r requirements.txt
    ```
 
+If `python` is not recognized, use `py` instead.
+
 ## Open the web app
 
-1. In the project folder, start the server and leave that terminal open:
+1. In the project folder, run:
    ```
    python -m server.app
    ```
 2. Open http://127.0.0.1:5000/ in your browser.
-3. Click **Need an account? Register**, enter an email and a password of at least 8 characters, then click **Create account**.
-4. Type a name under **New storyboard** and click **Create**.
-
-To stop the server, press `Ctrl + C` in its terminal.
+3. Click **Need an account? Register**, enter an email and password (8 or more characters), and click **Create account**.
 
 ## Open the desktop app
 
-1. Start the server first (step 1 above) and leave it running. The desktop app also works without it, but then your storyboards are only saved on this computer and will not sync.
-2. Open a **second** terminal in the project folder and run:
+1. Start the server (step 1 of **Open the web app**) and leave it running.
+2. Open a second PowerShell window in the project folder and run:
    ```
    python main.py
    ```
-3. Register or log in. Use the same email and password as on the web app to see the same storyboards in both.
+3. Log in with the same email and password.
 
-Changes you make in either app sync to the other within a few seconds. The top bar shows the sync status (for example "Synced 4:59 PM"), and **Sync now** forces a sync straight away.
+## Open on a different computer
 
-If the commands above do not work, try `py` instead of `python` (for example `py main.py`).
+### Host computer (the one running the server)
+
+1. Run `ipconfig` and note the **IPv4 Address**, for example `192.168.1.20`.
+2. In the project folder, run:
+   ```
+   $env:STORYSTRINGS_HOST = "0.0.0.0"
+   python -m server.app
+   ```
+3. If Windows asks about the firewall, choose **Private networks** and click **Allow access**.
+
+### Web app on the other computer
+
+1. Open `http://192.168.1.20:5000/` in a browser (use the host's address).
+2. Log in.
+
+### Desktop app on the other computer
+
+1. Do the **One-time setup**.
+2. In the project folder, run (use the host's address):
+   ```
+   $env:STORYSTRINGS_SERVER = "http://192.168.1.20:5000"
+   python main.py
+   ```
+3. Log in.
 
 ## How sync works
 

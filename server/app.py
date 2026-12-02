@@ -306,4 +306,7 @@ def _public(user: User) -> dict:
 
 if __name__ == "__main__":
     # Local development only. A real deployment runs behind HTTPS (NFR-3: TLS 1.3).
-    create_app().run(host="127.0.0.1", port=int(os.environ.get("PORT", "5000")))
+    # By default only this computer can connect. To let other computers on the same
+    # network use it, set STORYSTRINGS_HOST=0.0.0.0 (traffic is not encrypted).
+    create_app().run(host=os.environ.get("STORYSTRINGS_HOST", "127.0.0.1"),
+                     port=int(os.environ.get("PORT", "5000")))
