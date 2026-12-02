@@ -61,6 +61,11 @@ class CorkBoard(tk.Canvas):
         self.bind("<Motion>", self._hover)
 
     # ----- public -----
+    @property
+    def busy(self) -> bool:
+        """True while the user is dragging a note or a string."""
+        return self._drag is not None or self._string is not None
+
     def set_board(self, board: Storyboard) -> None:
         self.board = board
         self.redraw()

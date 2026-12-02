@@ -1,43 +1,257 @@
-// StoryStrings web prototype.
+// StoryStrings web app.
 //
-// DEMO ONLY: accounts and storyboards live in this browser's localStorage.
+// Accounts and cloud storage come from the StoryStrings server (server/app.py).
+// Storyboards are always saved in this browser first, so the app keeps working
+// offline; changes are queued and synced to the server in the background. The
+// rules are the same as in the desktop app: last write wins, and deletions are
+// remembered so other devices remove the storyboard too.
+//
 // The data shapes mirror the Python models (Storyboard / StoryElement /
-// ElementLink) and the rules mirror StoryboardEditor, so this can later be
-// pointed at the real server instead of localStorage.
+// ElementLink) and the editing rules mirror StoryboardEditor.
 
 const TYPES = ["character", "setting", "plot", "mythology"];
-const USERS_KEY = "ss_users";
-const SESSION_KEY = "ss_session";
-const boardsKey = (email) => `ss_boards_${email}`;
+const SESSION_KEY = "ss_session";                      // {token, user} so you stay signed in
+const boardsKey = () => `ss_boards_${currentUser.user_id}`;
+const pendingKey = () => `ss_pending_${currentUser.user_id}`;
+
+// Served by the server: same origin. Opened as a file: talk to a local server.
+const API = window.STORYSTRINGS_SERVER || (location.protocol.startsWith("http") ? "" : "http://127.0.0.1:5000");
 
 const $ = (id) => document.getElementById(id);
 const uid = () => crypto.randomUUID().replaceAll("-", "");
 const nowIso = () => new Date().toISOString();
+// Milliseconds since 1970 for a timestamp from either side (the server sends microseconds).
+const ts = (iso) => Date.parse(String(iso).replace(/(\.\d{3})\d+/, "$1"));
 
 let registerMode = false;
-let currentEmail = null;
-let boards = [];          // all of the user's storyboards
+let session = null;       // {token, user: {user_id, email}} while signed in
+let currentUser = null;
+let boards = [];          // all of the user's storyboards (the local copy)
 let board = null;         // the storyboard open in the editor
 let editingId = null;     // element currently being edited
 let view = "board";       // "board" (bulletin board) or "list"
+let interacting = false;  // true while the user is dragging a note or a string
 const NOTE_W = 190;       // note width in px (keeps string endpoints simple)
 
-// ---------- storage ----------
+// ---------- local storage ----------
 const load = (key, fallback) => JSON.parse(localStorage.getItem(key) || "null") ?? fallback;
 const store = (key, value) => localStorage.setItem(key, JSON.stringify(value));
 
-async function hash(text) {
-  const bytes = new TextEncoder().encode(text);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+// Auto-save: every change to the open storyboard goes through here.
+function persist() {
+  if (board) {
+    board.last_modified = nowIso();
+    markPending(board.storyboard_id, "put");
+  }
+  store(boardsKey(), boards);
+  $("save-status").textContent = `Saved ${new Date().toLocaleTimeString()}`;
+  scheduleSync();
 }
 
-// Auto-save: every change goes through here.
-function persist() {
-  if (board) board.last_modified = nowIso();
-  store(boardsKey(currentEmail), boards);
-  $("save-status").textContent = `Saved ${new Date().toLocaleTimeString()}`;
+// ---------- the server ----------
+class OfflineError extends Error {}               // could not reach the server
+class AuthError extends Error {}                  // not signed in, or the session expired
+class ApiError extends Error {
+  constructor(status, message, body) { super(message); this.status = status; this.body = body; }
 }
+
+async function api(method, path, body, auth = true) {
+  const headers = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (auth && session) headers.Authorization = `Bearer ${session.token}`;
+  let response;
+  try {
+    response = await fetch(API + path, {
+      method, headers, signal: AbortSignal.timeout(8000),
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch {
+    throw new OfflineError("Cannot reach the server.");
+  }
+  let data = null;
+  if (response.status !== 204) { try { data = await response.json(); } catch { /* no body */ } }
+  if (response.ok) return data;
+  const message = data?.error || `The server returned an error (${response.status}).`;
+  if (response.status === 401 && auth) throw new AuthError(message);
+  throw new ApiError(response.status, message, data);
+}
+
+// ---------- sync ----------
+let pendingChanges = {};  // storyboard_id -> {op: "put" | "delete", v}; kept across reloads
+let changeCounter = 0;    // v: lets a sync tell whether a storyboard changed while it was uploading
+let syncing = false;
+let syncState = "idle";   // idle | syncing | synced | pending | offline | signed_out | error
+let syncTimer = null;
+let lastAttempt = 0;
+let lastSynced = null;
+
+const pendingCount = () => Object.keys(pendingChanges).length;
+
+function markPending(id, op) {
+  pendingChanges[id] = { op, v: ++changeCounter };
+  store(pendingKey(), pendingChanges);
+  if (syncState === "idle" || syncState === "synced") setSyncState("pending");
+}
+
+function donePending(id, change) {
+  if (pendingChanges[id]?.v === change.v) {      // not changed again meanwhile
+    delete pendingChanges[id];
+    store(pendingKey(), pendingChanges);
+  }
+}
+
+function setSyncState(state) {
+  syncState = state;
+  const n = pendingCount();
+  const waiting = `${n} change${n === 1 ? "" : "s"} waiting`;
+  const texts = {
+    idle: "",
+    syncing: "Syncing...",
+    pending: `${waiting} to sync`,
+    offline: n ? `Offline - ${waiting}` : "Offline - working locally",
+    signed_out: "Sign in again to sync",
+    error: "Sync problem - will retry",
+    synced: lastSynced ? `Synced ${lastSynced.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "",
+  };
+  $("sync-status").textContent = texts[state];
+}
+
+function scheduleSync(delay = 1500) {              // wait a moment so a burst of edits goes out together
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, delay);
+}
+
+async function syncNow() {
+  if (syncing || !session) return;
+  syncing = true;
+  lastAttempt = Date.now();
+  setSyncState("syncing");
+  const changed = new Set();                       // storyboards whose local copy this run changed
+  try {
+    await pushPending(changed);
+    await pullChanges(changed);
+    if (pendingCount()) await pushPending(changed);  // things the pull found had been missed
+    lastSynced = new Date();
+    setSyncState(pendingCount() ? "error" : "synced");
+  } catch (e) {
+    if (e instanceof OfflineError) setSyncState("offline");
+    else if (e instanceof AuthError) { syncing = false; return endSession("Your session expired. Please sign in again; your changes are kept."); }
+    else setSyncState("error");
+  } finally {
+    syncing = false;
+  }
+  refreshAfterSync(changed);
+}
+
+// 1. Send local changes
+async function pushPending(changed) {
+  for (const [id, change] of Object.entries({ ...pendingChanges })) {
+    try {
+      if (change.op === "delete") {
+        await api("DELETE", `/api/storyboards/${id}`);
+        donePending(id, change);
+        continue;
+      }
+      const local = boards.find((b) => b.storyboard_id === id);
+      if (!local) { donePending(id, change); continue; }
+      try {
+        await api("PUT", `/api/storyboards/${id}`, { storyboard: local });
+      } catch (e) {
+        const unchanged = pendingChanges[id]?.v === change.v;
+        if (e instanceof ApiError && e.status === 409 && e.body?.status === "newer") {
+          // Edited more recently on another device: theirs wins.
+          if (unchanged && ts(e.body.storyboard.last_modified) > ts(local.last_modified)) {
+            replaceLocal(e.body.storyboard);
+            changed.add(id);
+          }
+        } else if (e instanceof ApiError && e.status === 410) {
+          // Deleted on another device after this edit: the delete wins.
+          if (unchanged) { removeLocal(id); changed.add(id); }
+        } else {
+          throw e;
+        }
+      }
+      donePending(id, change);
+    } catch (e) {
+      if (e instanceof ApiError) continue;         // this storyboard was refused; the rest still sync
+      throw e;
+    }
+  }
+}
+
+// 2. Bring in cloud changes
+async function pullChanges(changed) {
+  const index = await api("GET", "/api/storyboards");
+  const remoteIds = new Set();
+  for (const summary of index.storyboards) {
+    const id = summary.storyboard_id;
+    remoteIds.add(id);
+    if (pendingChanges[id]) continue;              // our own change goes first
+    const local = boards.find((b) => b.storyboard_id === id);
+    if (!local || ts(summary.last_modified) > ts(local.last_modified)) {
+      const { storyboard } = await api("GET", `/api/storyboards/${id}`);
+      const now = boards.find((b) => b.storyboard_id === id);
+      // Skip it if the user edited the storyboard while it was downloading.
+      if (pendingChanges[id] || (now && now.last_modified !== local?.last_modified)) continue;
+      replaceLocal(storyboard);
+      changed.add(id);
+    } else if (ts(summary.last_modified) < ts(local.last_modified)) {
+      markPending(id, "put");                      // the cloud missed an edit
+    }
+  }
+  const deletedIds = new Set();
+  for (const tomb of index.deleted) {
+    const id = tomb.storyboard_id;
+    deletedIds.add(id);
+    const local = boards.find((b) => b.storyboard_id === id);
+    if (!local || remoteIds.has(id) || pendingChanges[id]) continue;
+    if (ts(local.last_modified) > ts(tomb.deleted_at)) markPending(id, "put");   // edited after the delete
+    else { removeLocal(id); changed.add(id); }
+  }
+  // Storyboards the cloud has never heard of (made offline, or before sync existed).
+  for (const b of boards) {
+    const id = b.storyboard_id;
+    if (!remoteIds.has(id) && !deletedIds.has(id) && !pendingChanges[id]) markPending(id, "put");
+  }
+}
+
+function replaceLocal(remote) {
+  const i = boards.findIndex((b) => b.storyboard_id === remote.storyboard_id);
+  if (i >= 0) boards[i] = remote; else boards.push(remote);
+  store(boardsKey(), boards);
+}
+
+function removeLocal(id) {
+  boards = boards.filter((b) => b.storyboard_id !== id);
+  store(boardsKey(), boards);
+}
+
+// Show what another device changed, without disturbing what the user is doing.
+function refreshAfterSync(changed) {
+  if (!changed.size || !session) return;
+  if (!$("list-view").hidden) return showList();
+  if ($("editor-view").hidden || !board) return;
+  const id = board.storyboard_id;
+  if (!changed.has(id)) return;
+  if (interacting || editingId) return setTimeout(() => refreshAfterSync(changed), 500);
+  const fresh = boards.find((b) => b.storyboard_id === id);
+  if (!fresh) {
+    alert("This storyboard was deleted on another device.");
+    return showList();
+  }
+  board = fresh;
+  if (document.activeElement !== $("board-name")) $("board-name").value = board.title;
+  renderEditor();
+}
+
+// Retry every 5 seconds while changes are waiting or there is no connection
+// (so they go out soon after it returns), otherwise check every 30 seconds.
+setInterval(() => {
+  if (!session || syncing) return;
+  const waiting = pendingCount() > 0 || syncState === "offline" || syncState === "error";
+  if (Date.now() - lastAttempt >= (waiting ? 5000 : 30000)) syncNow();
+}, 1000);
+window.addEventListener("online", () => syncNow());
 
 // ---------- tiny DOM helper ----------
 function h(tag, props = {}, ...children) {
@@ -69,41 +283,76 @@ function setAuthMode(register) {
 
 async function handleAuth(event) {
   event.preventDefault();
-  const email = $("email").value.trim().toLowerCase();
+  const email = $("email").value.trim();
   const password = $("password").value;
-  if (password.length < 8) return authError("Password must be at least 8 characters.");
-
-  const users = load(USERS_KEY, {});
-  const passwordHash = await hash(password);
-  if (registerMode) {
-    if (users[email]) return authError("An account with that email already exists.");
-    users[email] = passwordHash;
-    store(USERS_KEY, users);
-  } else if (users[email] !== passwordHash) {
-    // Same message for unknown email and wrong password, like AuthService.
-    return authError("Incorrect email or password.");
+  authError("Signing in...");
+  try {
+    if (registerMode) await api("POST", "/api/auth/register", { email, password }, false);
+    const login = await api("POST", "/api/auth/login", { email, password }, false);
+    session = { token: login.token, user: login.user };
+  } catch (e) {
+    return authError(e instanceof OfflineError
+      ? "Cannot reach the server. Check your connection and try again."
+      : e.message);
   }
+  store(SESSION_KEY, session);
   $("auth-form").reset();
-  startSession(email);
+  authError("");
+  startSession();
 }
 
 const authError = (msg) => { $("auth-error").textContent = msg; };
 
-function startSession(email) {
-  currentEmail = email;
-  sessionStorage.setItem(SESSION_KEY, email);
-  boards = load(boardsKey(email), []);
-  $("user-email").textContent = email;
+function startSession() {
+  currentUser = session.user;
+  adoptPrototypeStoryboards();
+  boards = load(boardsKey(), []);
+  pendingChanges = load(pendingKey(), {});
+  changeCounter = Math.max(0, ...Object.values(pendingChanges).map((c) => c.v));
+  $("user-email").textContent = currentUser.email;
+  setSyncState(pendingCount() ? "pending" : "idle");
   showList();
+  syncNow();
 }
 
-function logout() {
-  sessionStorage.removeItem(SESSION_KEY);
-  currentEmail = null;
+// Storyboards made in the earlier, browser-only version were stored under the email.
+// Add them to the account (skipping any already there) and queue them for upload.
+function adoptPrototypeStoryboards() {
+  const oldKey = `ss_boards_${currentUser.email}`;
+  const old = load(oldKey, null);
+  if (!old) return;
+  const mine = load(boardsKey(), []);
+  const pending = load(pendingKey(), {});
+  let v = Math.max(0, ...Object.values(pending).map((c) => c.v));
+  for (const b of old) {
+    if (mine.some((x) => x.storyboard_id === b.storyboard_id)) continue;
+    mine.push({ ...b, owner_id: currentUser.user_id });
+    pending[b.storyboard_id] = { op: "put", v: ++v };
+  }
+  store(boardsKey(), mine);
+  store(pendingKey(), pending);
+  localStorage.removeItem(oldKey);
+}
+
+async function logout() {
+  if (session && pendingCount() && syncState !== "offline") await syncNow();   // send what is waiting
+  if (session) api("POST", "/api/auth/logout").catch(() => {});
+  endSession();
+}
+
+// Leave the signed-in state. The local copy and queued changes stay for the next sign-in.
+function endSession(message = "") {
+  clearTimeout(syncTimer);
+  session = null;
+  currentUser = null;
   boards = [];
   board = null;
+  pendingChanges = {};
+  localStorage.removeItem(SESSION_KEY);
+  setSyncState("idle");
   setAuthMode(false);
   show("auth-view");
+  if (message) authError(message);
 }
 
 // ---------- storyboard list ----------
@@ -113,7 +362,7 @@ function showList() {
   show("list-view");
   const list = $("board-list");
   list.replaceChildren();
-  const sorted = [...boards].sort((a, b) => b.last_modified.localeCompare(a.last_modified));
+  const sorted = [...boards].sort((a, b) => ts(b.last_modified) - ts(a.last_modified));
   $("list-empty").hidden = sorted.length > 0;
 
   for (const b of sorted) {
@@ -133,18 +382,22 @@ function createBoard(event) {
   const title = $("board-title").value.trim();
   if (!title) return;
   const created = nowIso();
-  const b = { storyboard_id: uid(), title, created_date: created,
-              last_modified: created, elements: [], links: [] };
+  const b = { storyboard_id: uid(), title, created_date: created, last_modified: created,
+              elements: [], links: [] };
   boards.push(b);
   $("board-form").reset();
-  store(boardsKey(currentEmail), boards);
+  store(boardsKey(), boards);
+  markPending(b.storyboard_id, "put");
+  scheduleSync();
   openBoard(b.storyboard_id);
 }
 
 function deleteBoard(b) {
   if (!confirm(`Delete "${b.title}" and everything in it? This cannot be undone.`)) return;
   boards = boards.filter((x) => x.storyboard_id !== b.storyboard_id);
-  store(boardsKey(currentEmail), boards);
+  store(boardsKey(), boards);
+  markPending(b.storyboard_id, "delete");
+  scheduleSync();
   showList();
 }
 
@@ -303,6 +556,7 @@ function startDrag(e, note, el) {
   const startX = e.clientX, startY = e.clientY, origX = el.x, origY = el.y;
   note.setPointerCapture(e.pointerId);
   note.classList.add("dragging");
+  interacting = true;
 
   const move = (ev) => {
     const maxX = cork.clientWidth - NOTE_W;
@@ -318,6 +572,7 @@ function startDrag(e, note, el) {
     note.removeEventListener("pointerup", end);
     note.removeEventListener("pointercancel", end);
     note.classList.remove("dragging");
+    interacting = false;
     persist();                       // auto-save the new position
   };
   note.addEventListener("pointermove", move);
@@ -337,6 +592,7 @@ function startString(e, el) {
   const temp = svgEl("line", { class: "temp", x1: origin.x, y1: origin.y, x2: origin.x, y2: origin.y });
   svg.append(temp);
   pin.setPointerCapture(e.pointerId);
+  interacting = true;
 
   const noteUnder = (ev) => {
     const target = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".note");
@@ -355,6 +611,7 @@ function startString(e, el) {
     }
   };
   const end = (ev) => {
+    interacting = false;
     pin.removeEventListener("pointermove", move);
     pin.removeEventListener("pointerup", end);
     pin.removeEventListener("pointercancel", end);
@@ -507,7 +764,8 @@ function renderLinkForm() {
 $("auth-form").addEventListener("submit", handleAuth);
 $("auth-toggle").addEventListener("click", (e) => { e.preventDefault(); setAuthMode(!registerMode); });
 $("logout-btn").addEventListener("click", logout);
-$("home-link").addEventListener("click", (e) => { e.preventDefault(); if (currentEmail) showList(); });
+$("sync-btn").addEventListener("click", () => syncNow());
+$("home-link").addEventListener("click", (e) => { e.preventDefault(); if (currentUser) showList(); });
 $("board-form").addEventListener("submit", createBoard);
 $("back-btn").addEventListener("click", showList);
 $("board-name").addEventListener("change", renameBoard);
@@ -518,5 +776,6 @@ $("view-list").addEventListener("click", () => setView("list"));
 document.addEventListener("click", hideStringMenu);
 setView("board");
 
-const existing = sessionStorage.getItem(SESSION_KEY);
-if (existing) startSession(existing); else show("auth-view");
+// Stay signed in across visits: use the saved session, and keep working even if the server is down.
+session = load(SESSION_KEY, null);
+if (session) startSession(); else show("auth-view");

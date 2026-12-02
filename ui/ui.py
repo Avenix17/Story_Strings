@@ -4,18 +4,29 @@ Screens match the web UI (web/): log in / register, storyboard list, and the
 storyboard editor with a bulletin-board view and a list view. Everything goes
 through AuthService and StoryboardEditor, so accounts, ownership checks and
 auto-save are the real ones, not a demo.
+
+Signing in goes to the server (sync/account.py) and falls back to this device
+when there is no connection. Every change is saved locally first and then synced
+to the cloud in the background (sync/sync_manager.py), so the app keeps working
+offline; the header shows the sync status.
 """
 import os
+import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from auth.auth import AuthError, AuthService
 from data.storyboard_store import StoryboardStore
+from data.sync_queue import SyncQueue
 from data.user_store import UserStore
+from export.export import ExportError, ExportService, backup_filename, suggested_filename
 from models import ElementType, Storyboard
 from storyboard.storyboard import StoryboardEditor, StoryboardError
+from sync.account import CloudAccount
+from sync.cloud_client import CloudClient
+from sync.sync_manager import SyncManager, SyncResult
 
 from . import theme
 from .board_canvas import BoardActions, CorkBoard
@@ -30,15 +41,31 @@ def default_db_path() -> str:
     return str(home / "storystrings.db")
 
 
+def default_server_url() -> str:
+    """Where the StoryStrings server runs (STORYSTRINGS_SERVER overrides it)."""
+    return os.environ.get("STORYSTRINGS_SERVER", "http://127.0.0.1:5000")
+
+
 # ---------------------------------------------------------------- app shell
 class App(tk.Tk):
-    def __init__(self, db_path: str | None = None):
+    def __init__(self, db_path: str | None = None, cloud: CloudClient | None = None):
+        """`cloud` is the server connection; pass CloudClient(None) to run without one."""
         super().__init__()
-        db_path = db_path or default_db_path()
-        self.users = UserStore(db_path)
-        self.boards = StoryboardStore(db_path)
+        self.db_path = db_path or default_db_path()
+        self.users = UserStore(self.db_path)
+        self.boards = StoryboardStore(self.db_path)
+        self.queue = SyncQueue(self.db_path)
         self.auth = AuthService(self.users)
-        self.editor = StoryboardEditor(self.auth, self.boards)
+        self.cloud = cloud or CloudClient(default_server_url())
+        self.account = CloudAccount(self.auth, self.users, self.boards, self.queue, self.cloud)
+        self.sync: SyncManager | None = None
+        self._tick_job = None
+        self._sync_job = None
+        self._last_attempt = 0.0
+        # Every save and delete is handed to the sync queue through these hooks.
+        self.editor = StoryboardEditor(self.auth, self.boards, on_change=self._board_changed,
+                                       on_delete=self._board_deleted)
+        self.exporter = ExportService(self.auth, self.boards, on_change=self._board_changed)
 
         self.title("StoryStrings")
         self.geometry("1100x820")
@@ -54,6 +81,10 @@ class App(tk.Tk):
         self.userbar = tk.Frame(header, bg=theme.BRAND)
         self.user_label = theme.label(self.userbar, "", 10, fg=theme.WHITE)
         self.user_label.pack(side="left", padx=10)
+        self.sync_label = theme.label(self.userbar, "", 9, fg="#c9d6ea")
+        self.sync_label.pack(side="left", padx=(0, 8))
+        theme.button(self.userbar, "Sync now", self._start_sync, "secondary", on_dark=True,
+                     small=True).pack(side="left", padx=(0, 10))
         theme.button(self.userbar, "Log out", self.logout, "secondary", on_dark=True).pack(side="left")
 
         self.body = tk.Frame(self, bg=theme.BG)
@@ -61,6 +92,7 @@ class App(tk.Tk):
         self.view: tk.Frame | None = None
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.show_login()
+        self._tick_job = self.after(1000, self._tick)
 
     def _style_ttk(self) -> None:
         style = ttk.Style(self)
@@ -68,8 +100,14 @@ class App(tk.Tk):
         self.option_add("*TCombobox*Listbox.font", theme.font(10))
 
     def _close(self) -> None:
-        self.users.close()
-        self.boards.close()
+        for job in (self._tick_job, self._sync_job):
+            if job is not None:
+                self.after_cancel(job)
+        self._tick_job = self._sync_job = None
+        if self.sync is not None:
+            self.sync.close()
+        for store in (self.users, self.boards, self.queue):
+            store.close()
         self.destroy()
 
     def _swap(self, view: tk.Frame) -> None:
@@ -94,8 +132,88 @@ class App(tk.Tk):
         self._swap(EditorView(self.body, self, storyboard_id))
 
     def logout(self) -> None:
-        self.auth.logout()
+        if self.sync is not None:
+            if self.sync.pending_count() and self.sync.sync_status != "offline":
+                self.sync.sync_now()           # send what is waiting while we still can
+            self.sync.close()
+            self.sync = None
+        self.account.logout()
         self.show_login()
+
+    # ----- cloud sync -----
+    def start_sync(self, user) -> None:
+        """Begin syncing for a user who just signed in."""
+        if self.sync is not None:
+            self.sync.close()
+        self.sync = SyncManager(self.db_path, user.user_id, self.cloud, self.account.ensure_token)
+        self._last_attempt = 0.0               # the next tick syncs right away
+        self._update_sync_label()
+
+    def _board_changed(self, board: Storyboard) -> None:
+        if self.sync is not None:
+            self.sync.queue_change(board)
+            self._sync_soon()
+
+    def _board_deleted(self, storyboard_id: str) -> None:
+        if self.sync is not None:
+            self.sync.queue_delete(storyboard_id)
+            self._sync_soon()
+
+    def _sync_soon(self) -> None:
+        """Sync shortly after a change; the short wait lets a burst of edits go out together."""
+        if self._sync_job is None:
+            self._sync_job = self.after(1500, self._run_scheduled_sync)
+
+    def _run_scheduled_sync(self) -> None:
+        self._sync_job = None
+        self._start_sync()
+
+    def _start_sync(self) -> None:
+        if self.sync is not None and self.sync.sync_in_background():
+            self._last_attempt = time.monotonic()
+            self._update_sync_label()
+
+    def _tick(self) -> None:
+        """Once a second: collect finished syncs and decide whether to start another.
+        Changes waiting (or no connection) are retried every 5 seconds, so they go out
+        soon after the connection returns (NFR-2); otherwise it checks every 30."""
+        if self._tick_job is not None:
+            self.after_cancel(self._tick_job)      # never run two timers at once
+        self._tick_job = None
+        try:
+            if self.sync is not None:
+                result = self.sync.poll()
+                if result is not None:
+                    self._on_sync_result(result)
+                if not self.sync.is_syncing:
+                    waiting = (self.sync.pending_count() > 0
+                               or self.sync.sync_status in ("offline", "error"))
+                    if time.monotonic() - self._last_attempt >= (5 if waiting else 30):
+                        self._start_sync()
+                self._update_sync_label()
+        finally:
+            self._tick_job = self.after(1000, self._tick)
+
+    def _on_sync_result(self, result: SyncResult) -> None:
+        if result.changed_ids and hasattr(self.view, "on_remote_changes"):
+            self.view.on_remote_changes(result)
+
+    def _update_sync_label(self) -> None:
+        sync = self.sync
+        if sync is None:
+            return
+        pending = sync.pending_count()
+        waiting = f"{pending} change{'s' if pending != 1 else ''} waiting"
+        text = {
+            "syncing": "Syncing...",
+            "pending": f"{waiting} to sync",
+            "offline": f"Offline - {waiting}" if pending else "Offline - working locally",
+            "signed_out": "Sign in again to sync",
+            "error": "Sync problem - will retry",
+        }.get(sync.sync_status, "")
+        if sync.sync_status == "synced" and sync.last_sync is not None:
+            text = f"Synced {sync.last_sync.astimezone().strftime('%I:%M %p').lstrip('0')}"
+        self.sync_label.configure(text=text)
 
 
 # ---------------------------------------------------------------- login
@@ -142,13 +260,17 @@ class LoginView(tk.Frame):
 
     def on_submit(self) -> None:
         email, password = self.email.get(), self.password.get()
+        self.error.configure(text="Signing in...", fg=theme.MUTED)
+        self.update_idletasks()
         try:
             if self.register_mode:
-                self.app.auth.register(email, password)
-            self.app.auth.login(email, password)
+                user = self.app.account.register(email, password)
+            else:
+                user = self.app.account.login(email, password)
         except AuthError as e:
-            self.error.configure(text=str(e))
+            self.error.configure(text=str(e), fg=theme.DANGER)
             return
+        self.app.start_sync(user)
         self.app.show_home()
 
 
@@ -174,9 +296,74 @@ class ListView(tk.Frame):
         self.error.pack(anchor="w")
         title.focus_set()
 
+        tools = tk.Frame(wrap, bg=theme.BG)
+        tools.pack(fill="x", pady=(0, 8))
+        theme.label(tools, "Your storyboards", 12, "bold", fg=theme.BRAND).pack(side="left")
+        theme.button(tools, "Restore backup...", self.restore_backup, "secondary",
+                     small=True).pack(side="right")
+        theme.button(tools, "Create backup...", self.create_backup, "secondary",
+                     small=True).pack(side="right", padx=(0, 8))
+
         self.list = theme.ScrollFrame(wrap)
         self.list.pack(fill="both", expand=True)
         self.render()
+
+    def on_remote_changes(self, result: SyncResult) -> None:
+        """A sync brought in changes from another device."""
+        self.render()
+
+    def create_backup(self) -> None:
+        path = filedialog.asksaveasfilename(
+            parent=self, defaultextension=".json", initialfile=backup_filename(),
+            filetypes=[("StoryStrings backup", "*.json")])
+        if not path:
+            return
+        try:
+            self.app.exporter.write_backup(path)
+        except (ExportError, OSError) as e:
+            messagebox.showerror("Backup failed", str(e), parent=self)
+            return
+        messagebox.showinfo("Backup created", f"All your storyboards were saved to:\n{path}", parent=self)
+
+    def restore_backup(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self, filetypes=[("StoryStrings backup", "*.json"), ("All files", "*.*")])
+        if not path:
+            return
+        exporter = self.app.exporter
+        try:
+            backup = exporter.read_backup(path)
+            preview = exporter.preview_restore(backup)
+        except (ExportError, OSError) as e:
+            messagebox.showerror("Restore failed", str(e), parent=self)
+            return
+        if not (preview.new or preview.updated or preview.conflicts):
+            messagebox.showinfo("Nothing to restore",
+                                "Everything in this backup is already in your account.", parent=self)
+            return
+        summary = (f"Recreate {len(preview.new)} deleted or missing storyboard(s)\n"
+                   f"Replace {len(preview.updated)} with the newer backed-up copy\n"
+                   f"Leave {len(preview.unchanged)} as they are")
+        overwrite = False
+        if preview.conflicts:
+            answer = messagebox.askyesnocancel(
+                "Restore backup",
+                f"{summary}\n\n{len(preview.conflicts)} storyboard(s) were edited after this backup "
+                "was made. Replace those with the backup versions too?\n\n"
+                "Yes = replace them    No = keep my newer edits", parent=self)
+            if answer is None:
+                return
+            overwrite = answer
+        elif not messagebox.askyesno("Restore backup", f"{summary}\n\nRestore now?", parent=self):
+            return
+        try:
+            result = exporter.restore_backup(backup, overwrite_newer=overwrite)
+        except (ExportError, OSError) as e:
+            messagebox.showerror("Restore failed", str(e), parent=self)
+            return
+        self.render()
+        messagebox.showinfo("Restore complete",
+                            f"Restored {len(result.restored)} storyboard(s).", parent=self)
 
     def render(self) -> None:
         for child in self.list.inner.winfo_children():
@@ -234,6 +421,17 @@ class EditorView(tk.Frame):
         top.pack(fill="x")
         theme.button(top, "← All storyboards", app.show_home, "secondary").pack(side="left")
         self.name = tk.StringVar(value=self.board.title)
+        self.status = theme.label(top, "", 9, fg=theme.MUTED)
+        self.status.pack(side="right")
+        export = tk.Menubutton(top, text="Export", font=theme.font(10), fg=theme.BRAND,
+                               bg=theme.BRAND_LIGHT, activebackground="#d0dcec",
+                               activeforeground=theme.BRAND, relief="flat", bd=0,
+                               padx=14, pady=5, cursor="hand2")
+        menu = tk.Menu(export, tearoff=0, font=theme.font(9))
+        menu.add_command(label="Export as PDF...", command=lambda: self.export("pdf"))
+        menu.add_command(label="Export as Markdown...", command=lambda: self.export("md"))
+        export.configure(menu=menu)
+        export.pack(side="right", padx=(0, 12))
         name = tk.Entry(top, textvariable=self.name, font=theme.font(15, "bold"), fg=theme.BRAND,
                         bg=theme.BG, relief="flat", highlightthickness=1,
                         highlightbackground=theme.BG, highlightcolor=theme.BRAND_MID,
@@ -241,8 +439,7 @@ class EditorView(tk.Frame):
         name.pack(side="left", fill="x", expand=True, padx=12, ipady=3)
         name.bind("<Return>", lambda _e: (self.rename(), self.focus_set()))
         name.bind("<FocusOut>", lambda _e: self.rename())
-        self.status = theme.label(top, "", 9, fg=theme.MUTED)
-        self.status.pack(side="right")
+        self.name_entry = name
 
         self.error = theme.label(wrap, "", 9, fg=theme.DANGER, anchor="w")
         self.error.pack(fill="x")
@@ -262,6 +459,39 @@ class EditorView(tk.Frame):
         self.cork: CorkBoard | None = None
         self.list_panel: ListPanel | None = None
         self.set_mode("board")
+
+    def export(self, kind: str) -> None:
+        label, ext = {"pdf": ("PDF", "pdf"), "md": ("Markdown", "md")}[kind]
+        path = filedialog.asksaveasfilename(
+            parent=self, defaultextension=f".{ext}",
+            initialfile=suggested_filename(self.board.title, ext), filetypes=[(label, f"*.{ext}")])
+        if not path:
+            return
+        write = self.app.exporter.write_pdf if kind == "pdf" else self.app.exporter.write_markdown
+        try:
+            write(self.sid, path)
+        except (ExportError, OSError) as e:
+            messagebox.showerror("Export failed", str(e), parent=self)
+            return
+        self.status.configure(text=f"Exported to {os.path.basename(path)}")
+
+    def on_remote_changes(self, result: SyncResult) -> None:
+        """A sync brought in changes from another device."""
+        if not self.winfo_exists():
+            return
+        if self.sid in result.deleted:
+            messagebox.showinfo("Storyboard deleted",
+                                "This storyboard was deleted on another device.", parent=self)
+            self.app.show_home()
+            return
+        if self.sid not in result.changed_ids:
+            return
+        if self.cork is not None and self.cork.busy:      # mid-drag: try again in a moment
+            self.after(500, lambda: self.on_remote_changes(result))
+            return
+        self.refresh()
+        if self.focus_get() is not self.name_entry:
+            self.name.set(self.board.title)
 
     # ----- add form -----
     def _build_add_form(self, parent) -> None:

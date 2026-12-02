@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import NamedTuple, Optional
 
 from models import ElementLink, ElementType, StoryElement, Storyboard
+from models.utils import parse_time
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS storyboards (
@@ -71,39 +72,76 @@ class StoryboardStore:
         Runs as one transaction, so a failed save leaves the previous version intact.
         """
         with self._conn:
-            cur = self._conn.execute(
-                """INSERT INTO storyboards
-                       (storyboard_id, owner_id, title, created_date, last_modified)
-                   VALUES (?, ?, ?, ?, ?)
-                   ON CONFLICT(storyboard_id) DO UPDATE SET
-                       title = excluded.title,
-                       last_modified = excluded.last_modified
-                   WHERE storyboards.owner_id = excluded.owner_id""",
-                (board.storyboard_id, board.owner_id, board.title,
-                 board.created_date.isoformat(), board.last_modified.isoformat()),
-            )
-            if cur.rowcount == 0:
-                raise StoryboardOwnerMismatchError(board.storyboard_id)
+            self._write(board)
 
-            self._conn.execute("DELETE FROM links WHERE storyboard_id = ?", (board.storyboard_id,))
-            self._conn.execute("DELETE FROM elements WHERE storyboard_id = ?", (board.storyboard_id,))
-            self._conn.executemany(
-                """INSERT INTO elements
-                       (element_id, storyboard_id, position, title, description, type, x, y)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                [(e.element_id, board.storyboard_id, i, e.title, e.description,
-                  e.type.value, e.x, e.y)
-                 for i, e in enumerate(board.elements.values())],
-            )
-            self._conn.executemany(
-                """INSERT INTO links
-                       (link_id, storyboard_id, position, source_element_id,
-                        target_element_id, relationship)
-                   VALUES (?, ?, ?, ?, ?, ?)""",
-                [(l.link_id, board.storyboard_id, i, l.source_element_id,
-                  l.target_element_id, l.relationship)
-                 for i, l in enumerate(board.links)],
-            )
+    def _write(self, board: Storyboard) -> None:
+        """The statements behind save(); the caller provides the transaction."""
+        cur = self._conn.execute(
+            """INSERT INTO storyboards
+                   (storyboard_id, owner_id, title, created_date, last_modified)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(storyboard_id) DO UPDATE SET
+                   title = excluded.title,
+                   last_modified = excluded.last_modified
+               WHERE storyboards.owner_id = excluded.owner_id""",
+            (board.storyboard_id, board.owner_id, board.title,
+             board.created_date.isoformat(), board.last_modified.isoformat()),
+        )
+        if cur.rowcount == 0:
+            raise StoryboardOwnerMismatchError(board.storyboard_id)
+
+        self._conn.execute("DELETE FROM links WHERE storyboard_id = ?", (board.storyboard_id,))
+        self._conn.execute("DELETE FROM elements WHERE storyboard_id = ?", (board.storyboard_id,))
+        self._conn.executemany(
+            """INSERT INTO elements
+                   (element_id, storyboard_id, position, title, description, type, x, y)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [(e.element_id, board.storyboard_id, i, e.title, e.description,
+              e.type.value, e.x, e.y)
+             for i, e in enumerate(board.elements.values())],
+        )
+        self._conn.executemany(
+            """INSERT INTO links
+                   (link_id, storyboard_id, position, source_element_id,
+                    target_element_id, relationship)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            [(l.link_id, board.storyboard_id, i, l.source_element_id,
+              l.target_element_id, l.relationship)
+             for i, l in enumerate(board.links)],
+        )
+
+    def replace_if_unchanged(self, board: Storyboard,
+                             expected: Optional[datetime]) -> bool:
+        """Save `board` only if the stored copy still has the `last_modified`
+        the caller read earlier (`None` = it must not exist yet).
+
+        Sync uses this to apply a cloud copy without wiping out an edit the
+        user made while the download was in progress. Returns False (and
+        saves nothing) if the stored copy changed in the meantime.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = self._conn.execute(
+                "SELECT last_modified FROM storyboards WHERE storyboard_id = ?",
+                (board.storyboard_id,),
+            ).fetchone()
+            current = parse_time(row[0]) if row else None
+            if current != expected:
+                self._conn.rollback()
+                return False
+            self._write(board)
+            self._conn.commit()
+            return True
+        except BaseException:
+            self._conn.rollback()
+            raise
+
+    def reassign_owner(self, old_owner_id: str, new_owner_id: str) -> None:
+        """Hand every storyboard of one account to another (used when a local
+        account is linked to its cloud account and gets the cloud's user ID)."""
+        with self._conn:
+            self._conn.execute("UPDATE storyboards SET owner_id = ? WHERE owner_id = ?",
+                               (new_owner_id, old_owner_id))
 
     def get(self, storyboard_id: str) -> Optional[Storyboard]:
         row = self._conn.execute(

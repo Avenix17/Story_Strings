@@ -5,7 +5,7 @@ from typing import Optional
 from .element_link import ElementLink
 from .element_type import ElementType
 from .story_element import StoryElement
-from .utils import new_id, now
+from .utils import new_id, now, parse_time
 
 
 @dataclass
@@ -101,8 +101,8 @@ class Storyboard:
             title=data["title"],
             owner_id=data["owner_id"],
             storyboard_id=data["storyboard_id"],
-            created_date=datetime.fromisoformat(data["created_date"]),
-            last_modified=datetime.fromisoformat(data["last_modified"]),
+            created_date=parse_time(data["created_date"]),
+            last_modified=parse_time(data["last_modified"]),
         )
         for e in data.get("elements", []):
             element = StoryElement.from_dict(e)

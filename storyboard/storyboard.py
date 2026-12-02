@@ -26,12 +26,15 @@ class InvalidEditError(StoryboardError):
 
 class StoryboardEditor:
     def __init__(self, auth: AuthService, store: StoryboardStore,
-                 on_change: Optional[Callable[[Storyboard], None]] = None):
-        """`on_change` is called with each storyboard after it is saved.
-        Pass SyncManager.queue_change here to hand changes to the SyncService."""
+                 on_change: Optional[Callable[[Storyboard], None]] = None,
+                 on_delete: Optional[Callable[[str], None]] = None):
+        """`on_change` is called with each storyboard after it is saved, and
+        `on_delete` with the ID of each storyboard that was deleted.
+        Pass SyncManager.queue_change and queue_delete to hand both to the SyncService."""
         self._auth = auth
         self._store = store
         self._on_change = on_change
+        self._on_delete = on_delete
 
     # Storyboards
     def create_storyboard(self, title: str) -> Storyboard:
@@ -56,6 +59,8 @@ class StoryboardEditor:
     def delete_storyboard(self, storyboard_id: str) -> None:
         self._load(storyboard_id)  # ownership check
         self._store.delete(storyboard_id)
+        if self._on_delete:
+            self._on_delete(storyboard_id)
 
     # Elements
     def add_element(self, storyboard_id: str, title: str,
