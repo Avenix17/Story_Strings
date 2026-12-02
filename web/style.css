@@ -11,6 +11,9 @@
 
 * { box-sizing: border-box; }
 
+/* Without this, rules like "display: flex" would keep elements with the hidden attribute on screen. */
+[hidden] { display: none !important; }
+
 body {
   margin: 0;
   font-family: system-ui, sans-serif;

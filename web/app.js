@@ -349,6 +349,7 @@ function endSession(message = "") {
   board = null;
   pendingChanges = {};
   localStorage.removeItem(SESSION_KEY);
+  $("user-email").textContent = "";
   setSyncState("idle");
   setAuthMode(false);
   show("auth-view");
