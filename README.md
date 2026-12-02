@@ -9,29 +9,43 @@ Preview
 Contributions
 # Installation
 
-## Running everything
+## Before you start (one time)
 
-1. Install the dependencies (once):
+1. Install [Python 3.10 or newer](https://www.python.org/downloads/). On Windows, keep the default options when installing (this includes tkinter, which the desktop app needs).
+2. Download the project and open a terminal in its folder:
+   ```
+   git clone https://github.com/Avenix17/Story_Strings.git
+   cd Story_Strings
+   ```
+3. Install the libraries the project uses:
+   ```
+   pip install -r requirements.txt
+   ```
 
-```
-pip install -r requirements.txt
-```
+## Open the web app
 
-2. Start the server. It stores every user's account and storyboards, and also serves the web app:
+1. In the project folder, start the server and leave that terminal open:
+   ```
+   python -m server.app
+   ```
+2. Open http://127.0.0.1:5000/ in your browser.
+3. Click **Need an account? Register**, enter an email and a password of at least 8 characters, then click **Create account**.
+4. Type a name under **New storyboard** and click **Create**.
 
-```
-python -m server.app
-```
+To stop the server, press `Ctrl + C` in its terminal.
 
-3. Use either (or both) clients with the same account:
-   - **Web app:** open http://127.0.0.1:5000/ in a browser.
-   - **Desktop app** (Python 3.10+; tkinter comes with the standard Windows installer):
+## Open the desktop app
 
-```
-python main.py
-```
+1. Start the server first (step 1 above) and leave it running. The desktop app also works without it, but then your storyboards are only saved on this computer and will not sync.
+2. Open a **second** terminal in the project folder and run:
+   ```
+   python main.py
+   ```
+3. Register or log in. Use the same email and password as on the web app to see the same storyboards in both.
 
-Register once, on either client, then sign in with the same email and password on the other.
+Changes you make in either app sync to the other within a few seconds. The top bar shows the sync status (for example "Synced 4:59 PM"), and **Sync now** forces a sync straight away.
+
+If the commands above do not work, try `py` instead of `python` (for example `py main.py`).
 
 ## How sync works
 
