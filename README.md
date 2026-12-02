@@ -11,19 +11,20 @@ Contributions
 
 ## Running everything
 
-1. Install the dependencies (once):
+1. Download the files of this repository.
+2. Install the dependencies (once):
 
 ```
 pip install -r requirements.txt
 ```
 
-2. Start the server. It stores every user's account and storyboards, and also serves the web app:
+3. Start the server. It stores every user's account and storyboards, and also serves the web app:
 
 ```
 python -m server.app
 ```
 
-3. Use either (or both) apps with the same account:
+4. Use either (or both) apps with the same account:
    - **Web app:** open http://127.0.0.1:5000/ in a browser.
    - **Desktop app** (Python 3.10+; tkinter comes with the standard Windows installer):
 
