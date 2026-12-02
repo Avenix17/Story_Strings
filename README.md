@@ -4,9 +4,9 @@ A storyboarding application for users to maintain characters, plot points, etc.
 # User Story
 As an author, I want an application that can easily organize, so I can storyboard my ideas.
 # Table of Contents
-Installation\  
+Installation  
 Preview\
-Contributions\
+Contributions
 # Installation
 
 ## Running everything
