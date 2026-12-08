@@ -18,18 +18,19 @@ Contributions
    ```
    
 2. Create and activate a virtual environment (in the VS Code terminal):
+   
    ```
    python -m venv .venv
    .venv\Scripts\Activate.ps1
    ```
 
-3. Install the dependencies and wait for it to finish:
+4. Install the dependencies and wait for it to finish:
 
    ```
    python -m pip install -r requirements.txt
    ```
 
-4.  Start the server. It stores every user's account and storyboards, and also serves the web app:
+5.  Start the server. It stores every user's account and storyboards, and also serves the web app:
 
    ```
    python -m server.app
