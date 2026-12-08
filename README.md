@@ -9,36 +9,76 @@ Preview\
 Contributions
 # Installation
 
-## Running everything
+## How to run the web application
+1. Clone the repository in a VS Code terminal and go into the folder:
+   
+   ```
+   git clone https://github.com/Avenix17/Story_Strings.git
+   cd Story_Strings
+   ```
+   
+2. Create and activate a virtual environment (in the VS Code terminal):
+   ```
+   python -m venv .venv
+   .venv\Scripts\Activate.ps1
+   ```
 
-1. Download the files of this repository.
-2. Install the dependencies (once):
+3. Install the dependencies and wait for it to finish:
 
-```
-pip install -r requirements.txt
-```
+   ```
+   python -m pip install -r requirements.txt
+   ```
 
-3. Start the server. It stores every user's account and storyboards, and also serves the web app:
+4.  Start the server. It stores every user's account and storyboards, and also serves the web app:
 
-```
-python -m server.app
-```
+   ```
+   python -m server.app
+   ```
 
-4. Use either (or both) apps with the same account:
-   - **Web app:** open http://127.0.0.1:5000/ in a browser.
-   - **Desktop app** (Python 3.10+; tkinter comes with the standard Windows installer):
+5. Open http://127.0.0.1:5000/ in a browser.
+   Create an account or log in.
 
-```
-python main.py
-```
+## How to run the desktop application
+There are two ways to do this:
 
-Register once, on either app, then sign in with the same email and password on the other.
+1. On Windows, download **StoryStrings.exe** from the [latest release](https://github.com/Avenix17/Story_Strings/releases/latest) and double-click it (no Python needed). The server from step 4 still has to be running. If Windows shows "Windows protected your PC", click **More info → Run anyway**.
+
+##OR
+
+1. Clone the repository in a VS Code terminal and go into the folder:
+   
+   ```
+   git clone https://github.com/Avenix17/Story_Strings.git
+   cd Story_Strings
+   ```
+   
+2. Create and activate a virtual environment (in the VS Code terminal):
+   
+   ```
+   python -m venv .venv
+   .venv\Scripts\Activate.ps1
+   ```
+
+3. Install the dependencies and wait for it to finish:
+
+   ```
+   pip install -r requirements.txt
+   ```
+
+4.  Start the server and leave this terminal running. It stores every user's account and storyboards.
+   
+   ```
+   python -m server.app
+   ```
+
+Register once, on either app, then sign in with the same email and password on the other. The two applications will sync, and your work will be saved.
+
 
 ## Tests
 
-```
-python -m unittest discover -s tests -t .
-```
+   ```
+   python -m unittest discover -s tests -t .
+   ```
 
 # Preview
 # Contributions
