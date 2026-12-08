@@ -32,6 +32,8 @@ python -m server.app
 python main.py
 ```
 
+   Or, on Windows, download **StoryStrings.exe** from the [latest release](https://github.com/Avenix17/Story_Strings/releases/latest) and double-click it (no Python needed). The server from step 3 still has to be running. If Windows shows "Windows protected your PC", click **More info → Run anyway**.
+
 Register once, on either app, then sign in with the same email and password on the other.
 
 ## Tests
